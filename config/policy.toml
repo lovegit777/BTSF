@@ -1,0 +1,29 @@
+# Operator policy: what agents may do without asking. HUMAN-EDITED ONLY — agents are denied write access.
+# Raising a limit here is how you grant standing approval; the file is the record of that approval.
+
+[vps]
+# Rental budget enforced by `tools/btsf res check / add`. 0 = renting disabled; agents must come to you with a proposal.
+max_usd_per_hour = 0.0
+max_usd_per_day = 0.0
+idle_alert_minutes = 15          # a paid machine idle this long raises a P1 event
+
+[caps]
+state_lines = 120
+plan_lines = 250
+archive_events = 1500
+
+[tidy]
+scratch_ttl_hours = 24
+stale_days = 7
+large_file_mb = 50
+
+[watch]
+upstream_interval = 60           # seconds; per-repo override: `interval` in [[upstream]]
+chain_interval = 120
+sensor_interval = 300
+stale_after_minutes = 15         # status flags a sensor that has not succeeded for this long
+
+[wake]
+# Command the poller runs (detached) on every P0 event; BTSF_EVENT_ID / _SUBNET / _TITLE are in its environment.
+# Examples in docs/operations.md. Empty = off.
+p0_cmd = ""

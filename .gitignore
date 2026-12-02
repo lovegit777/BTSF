@@ -1,0 +1,29 @@
+# secrets — never commit
+config/credentials*
+!config/credentials.example.toml
+.env
+.env.*
+*.pem
+*.key
+
+# runtime + local environments
+.btsf/
+.venv/
+__pycache__/
+*.pyc
+
+# per-subnet: clones, throwaway work, heavy artifacts (git is the archive for everything else)
+subnets/*/upstream/
+subnets/*/scratch/
+subnets/*/runs/*/
+subnets/*/intel/*.json
+subnets/*/intel/*.jsonl
+subnets/*/intel/*.txt
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+*.gguf
+
+# local Claude Code state
+.claude/settings.local.json

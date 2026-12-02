@@ -1,0 +1,2 @@
+# Installed into ROOT/.venv; tools/btsf re-execs into it. Only the chain sensor needs it.
+bittensor>=11,<12

@@ -1,0 +1,42 @@
+# Machine-readable config for {{NAME}}. Sensors re-read this on every poll — no restart needed.
+netuid = {{NETUID}}
+slug = "{{SLUG}}"
+network = "{{NETWORK}}"
+
+# Name of the metric that decides emissions on this subnet, exactly as builders log it (`--metric <name>=<value>`).
+# Set at onboarding. Parity runs must report it as a finite number, and the submission gate checks that one value.
+deciding_metric = ""
+
+[ours]
+# PUBLIC ss58 addresses only. Every hotkey under these coldkeys on this netuid is treated as ours.
+coldkeys = []
+hotkeys = []
+# Wallet NAME used for signing through btcli. Key files stay in ~/.bittensor/wallets and are never read by agents.
+wallet = ""
+
+{{UPSTREAMS}}
+[chain]
+enabled = true
+interval = 120              # seconds between metagraph snapshots
+ignore_uids = []            # owner / burn uids that hold incentive but are not competitors (set at onboarding)
+top_n = 10                  # submissions from miners ranked <= top_n raise P1, the rest are batched as P2
+reg_burst = 3               # registrations from one coldkey in one poll that count as a hotkey push
+burn_alert_pct = 20         # registration-cost move (vs last alert) that raises P1
+prune_alert_bottom = 5      # P0 when one of our hotkeys is this close to being pruned
+immunity_warn_blocks = 600  # P1 when immunity of one of our hotkeys ends within this many blocks (~2h)
+
+# Custom sensors: any command whose output change is news (leaderboard API, HF org listing, dashboard JSON).
+# First run records a baseline; later changes raise an event containing the diff.
+# Commands run sandboxed: only system directories and this workspace exist (read-only; no home, no credentials), and the
+# environment is an allow-list — base variables plus the names listed in `env`.
+# [[sensor]]
+# name = "leaderboard"
+# cmd = "curl -fsS https://example.org/api/leaderboard | jq -S '.[:20]'"
+# sev = "P1"
+# interval = 300
+# env = ["HF_TOKEN"]        # optional: variables this command may see — effective only after the human grants
+# proxy = true              # them to this sensor+command in config/policy.toml [sensor_env] (status shows the line)
+
+[discord]                   # used once [discord] feed_url is set in config/credentials.toml
+channels = []               # channel names to keep; empty = all
+p0_channels = []            # channels whose messages are P0; empty = every message is P0
