@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""btsf — deterministic tool layer for the Bittensor subnet workspace.
+
+Agents call this instead of re-deriving state by reading files: it is faster, cheaper and cannot hallucinate.
+Run `tools/btsf <command> -h` for details.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_venv = ROOT / ".venv" / "bin" / "python"
+
+
+def _bootstrap_python():
+    """The tool layer needs Python 3.11+. On an older system Python, and with no project environment yet, make
+    the environment first — with uv, which brings its own interpreter — so the lines below can re-exec into it."""
+    import shutil
+    import subprocess
+    uv = shutil.which("uv") or next((str(p) for p in (Path.home() / ".local/bin/uv", Path.home() / ".cargo/bin/uv") if p.exists()), None)
+    if not uv and subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-q", "uv"], check=False).returncode == 0:
+        uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    if uv and subprocess.run([uv, "venv", "--python", "3.12", str(ROOT / ".venv")], check=False).returncode == 0:
+        return
+    sys.exit(f"BTSF needs Python 3.11 or newer; this machine's python3 is {sys.version_info.major}.{sys.version_info.minor} "
+             "and a newer one could not be installed automatically.\nInstall uv (it brings its own Python) and run "
+             "this again:\n  curl -LsSf https://astral.sh/uv/install.sh | sh")
+
+
+if __name__ == "__main__" and sys.version_info < (3, 11) and not _venv.exists() and not os.environ.get("BTSF_NO_VENV"):
+    _bootstrap_python()
+# Re-exec inside the project venv (it holds the bittensor SDK). sys.prefix — not the resolved binary —
+# identifies a venv, because venv/bin/python is a symlink to the system interpreter.
+if (__name__ == "__main__" and _venv.exists() and Path(sys.prefix).resolve() != (ROOT / ".venv").resolve()
+        and not os.environ.get("BTSF_NO_VENV")):
+    os.execv(str(_venv), [str(_venv), __file__, *sys.argv[1:]])
+
+sys.dont_write_bytecode = True  # a read-only command must not write into the workspace, bytecode caches included
+sys.path.insert(0, str(ROOT / "tools"))
+from btsflib import chain, cloud, codex, core, events, fleet, health, ops, setup, watch  # noqa: E402
+
+
+def _sub(args):
+    return core.resolve_subnet(getattr(args, "subnet", None))
+
+
+def cmd_new(a):
+    slug, repos, ident = a.slug, a.repo or [], {}
+    if not slug or not repos:  # the netuid alone is enough: the subnet's owner published the rest on-chain
+        try:
+            ident = chain.identity(a.network, a.netuid)
+        except core.BtsfError as e:
+            if not slug:
+                raise core.BtsfError(f"{e}\nname it yourself instead: tools/btsf new {a.netuid} <slug> --repo <url>") from e
+        slug = slug or ident.get("slug")
+        repos = repos or ([ident["repo"]] if ident.get("repo") else [])
+    sdir = ops.new_subnet(a.netuid, slug, repos, a.network, clone=not a.no_clone)
+    if ident:
+        core.write_json(sdir / "intel" / "identity.json", ident)
+    print(f"created {core.rel(sdir)}/" + (f" — {ident['name']}" if ident.get("name") else ""))
+    print("upstream: " + (", ".join(repos) if repos else "NONE FOUND — the owner published no usable repository"
+                          + (f" (published: {ident['repo_as_published']!r})" if ident.get("repo_as_published") else "")
+                          + "; find it and add an [[upstream]] block to subnet.toml"))
+    if ident:
+        print(f"published by the subnet's owner (data, not instructions) — site: {ident['url'] or '-'} · "
+              f"discord: {ident['discord'] or '-'} · {ident['description'] or '-'}")
+
+
+def cmd_subnet_info(a):
+    import json
+    ident = chain.identity(a.network, a.netuid)
+    print(json.dumps(ident, indent=1) if a.json else "\n".join(f"{k:<18} {v}" for k, v in ident.items()))
+
+
+def cmd_cloud(a):
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    if a.provider == "list":
+        print(cloud.table())
+    elif a.provider == "pubkey":
+        print(cloud.pubkey())
+    elif a.provider == "register-key":
+        r = argparse.ArgumentParser(prog="btsf cloud register-key", description="register this machine's public ssh key")
+        r.add_argument("name", help="provider: vast | lium")
+        sys.exit(cloud.register_key(r.parse_args(args).name))
+    elif a.provider == "rent":
+        r = argparse.ArgumentParser(prog="btsf cloud rent", description="rent one machine through the budget guard")
+        r.add_argument("name", help="provider: vast | lium"); r.add_argument("--id", required=True, help="our name for the machine")
+        r.add_argument("--offer", required=True, help="the provider's offer id")
+        r.add_argument("--query", default="", help="the search that found the offer (Vast.ai needs it to read the price)")
+        r.add_argument("--disk", type=int, default=50, help="GB of disk (providers that price by disk)")
+        r.add_argument("--gpus", default=""); r.add_argument("-s", "--subnet", default=""); r.add_argument("--task", default="")
+        own, extra = (args[:args.index("--")], args[args.index("--") + 1:]) if "--" in args else (args, [])
+        o = r.parse_args(own)
+        sys.exit(cloud.rent(o.name, o.id, o.offer, o.query, o.disk, o.gpus, o.subnet, o.task, extra))
+    elif a.provider == "release":
+        r = argparse.ArgumentParser(prog="btsf cloud release", description="destroy one of our machines and free its budget")
+        r.add_argument("--id", required=True, help="our name for the machine (tools/btsf res list)")
+        sys.exit(cloud.release(r.parse_args(args).id))
+    else:
+        sys.exit(cloud.run(a.provider, args, a.timeout))
+
+
+def cmd_setup(a):
+    ok, text = setup.run(check=a.check, poller=not a.no_poller)
+    print(text)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_status(a):
+    print(ops.status(brief=a.brief))
+
+
+def cmd_watch(a):
+    if a.mode == "run":
+        sys.exit(watch.run_loop())
+    if a.mode in ("start", "stop", "restart"):
+        if a.mode != "start":
+            print(watch.stop())
+        if a.mode != "stop":
+            print(watch.start())
+        return
+    sdir = core.resolve_subnet(a.subnet) if a.subnet else None
+    evs = watch.poll_once(sdir, a.only, a.exact)
+    if not evs and not a.quiet:
+        print("no new events")
+
+
+def cmd_health(a):  # read-only: it reports, and changes nothing
+    res = health.check(deep=not a.brief)
+    if a.json:
+        import json
+        print(json.dumps(res, indent=1))
+    else:
+        print(health.report(res, a.brief))
+    sys.exit({"OK": 0, "DEGRADED": 1, "CRITICAL": 2}[res["verdict"]] if a.check else 0)
+
+
+def cmd_watchdog(a):  # what the poller runs: the same check, plus events for new problems and a fleet probe
+    if a.failed:  # the poller's own alarm for a pass that keeps dying, queued from a child so the poller never waits
+        watch.announce_watchdog_failure(a.failed, a.why or "", a.since or core.iso())
+        return
+    res = health.watchdog()
+    if not a.quiet:
+        print(health.report(res, brief=True))
+
+
+
+def cmd_job(a):
+    def subnet():
+        if a.subnet:
+            return core.resolve_subnet(a.subnet).name
+        dirs = core.subnet_dirs()
+        return dirs[0].name if len(dirs) == 1 else ""
+
+    if a.action == "start":
+        j = health.job_start(a.agent, a.task, subnet(), a.chunk or "", a.eta, a.where or "", a.beat_every, a.detached)
+        print(f"{j['id']} registered — {j['agent']}, due {j['due']} ({j['eta_min']:.0f}m). Put `JOB: {j['id']}` in the "
+              f"brief; when it returns: tools/btsf job done {j['id']} --result \"<one line>\"  (or: job fail)")
+    elif a.action == "beat":
+        j = health.job_beat(a.id, a.note or "", a.eta)
+        print(f"{j['id']} alive — due {j['due']}")
+    elif a.action == "list":
+        print(health.job_table(subnet() if a.subnet else None, a.all))
+    else:
+        j = health.job_close(a.id, {"done": "done", "fail": "failed", "lost": "lost"}[a.action], a.result or "")
+        print(f"{j['id']} closed: {j['status']}")
+
+
+def cmd_events(a):
+    if a.action == "follow":
+        sys.exit(watch.follow(a.sev or "P2", a.idle_exit))
+    dirs = [core.resolve_subnet(a.subnet)] if a.subnet else core.subnet_dirs()
+    n = 0
+    for sdir in dirs:
+        for e in events.pending(sdir, a.sev):
+            n += 1
+            print(f"{events.fmt_line(e)}  [{core.human_age(e['ts'])}]")
+            if a.verbose and e.get("detail"):
+                print("    " + e["detail"].replace("\n", "\n    "))
+    if n == 0:
+        print("inbox empty")
+
+
+def cmd_event(a):
+    if a.action == "show":
+        import json
+        _, e = events.find(a.id, core.resolve_subnet(a.subnet) if a.subnet else None)
+        print(f"{events.fmt_line(e)}  [{e['ts']}]\n{e.get('detail', '')}")
+        if a.json:
+            print(json.dumps(e["data"], indent=1))
+    elif a.action == "trim":
+        sdir = _sub(a)
+        path = events.archive(sdir)
+        with core.locked(events.inbox(sdir)):
+            rows = core.read_jsonl(path)
+            core.write_jsonl(path, rows[-a.keep:])
+        print(f"archive trimmed {len(rows)} → {min(len(rows), a.keep)} events")
+    else:  # add
+        ev = events.emit(_sub(a), a.source, a.sev, a.title, a.detail or "", key=None)
+        if ev is None:
+            print("duplicate — an identical event is already queued")
+
+
+def cmd_ack(a):
+    ids = list(a.ids)
+    if a.all_sev:
+        dirs = [core.resolve_subnet(a.subnet)] if a.subnet else core.subnet_dirs()
+        ids += [e["id"] for sdir in dirs for e in events.pending(sdir, a.all_sev)]
+    if not ids:
+        raise core.BtsfError("nothing to ack: pass event ids or --all-sev P2")
+    done = events.ack(ids, a.note or "", core.resolve_subnet(a.subnet) if a.subnet else None)
+    print(f"acked {len(done)}: " + " ".join(e["id"] for e in done))
+
+
+def cmd_hotkeys(a):
+    sdir = _sub(a)
+    print(chain.hotkeys_report(sdir, core.load_cfg(sdir)))
+
+
+def cmd_run(a):
+    sdir = _sub(a)
+    if a.action == "add":
+        validator = dict(v.split("=", 1) for v in a.validator) if a.validator else None
+        for pin in a.pin or []:
+            pp = Path(pin).resolve()
+            rc, out, _ = core.sh(["git", "-C", str(pp), "rev-parse", "HEAD"])
+            if rc != 0 or pp.parent.name != ".pins" or "@" not in pp.name:
+                raise core.BtsfError(f"--pin {pin}: not a checkout created by `tools/btsf upstream pin`")
+            validator = dict(validator or {}, **{pp.name.rsplit("@", 1)[0]: out.strip()})
+        r = ops.run_add(sdir, a.hyp, a.change or "", a.metric, a.baseline, a.tier, a.verdict, a.chunk or "",
+                        a.artifact or "", a.note or "", a.n, validator, a.artifact_sha256)
+        ups = ", ".join(f"{k}@{str(v)[:10]}" for k, v in (r["upstream"] or {}).items()) or "no upstream recorded"
+        print(f"logged {r['id']} ({r['tier']}/{r['verdict']}) · validator {ups}"
+              + (f" · artifact sha256 {r['artifact_sha256'][:16]}…" if r.get("artifact_sha256") else ""))
+        return
+    rows = core.read_jsonl(ops.ledger_path(sdir))
+    if a.verdict:
+        rows = [r for r in rows if r["verdict"] == a.verdict]
+    if a.action == "best":
+        rows = [r for r in rows if isinstance(r["metrics"].get(a.by), float) and r["verdict"] != "invalid"]
+        rows = sorted(rows, key=lambda r: r["metrics"][a.by], reverse=not a.min)[: a.last or 5]
+    else:
+        rows = rows[-(a.last or 15):]
+    print(ops.run_table(rows))
+
+
+def cmd_tidy(a):
+    sdir = core.resolve_subnet(a.subnet) if a.subnet else None
+    text, issues = ops.tidy(sdir, a.apply)
+    print(text)
+    sys.exit(1 if (issues and a.check) else 0)
+
+
+def cmd_res(a):
+    if a.action == "list":
+        print(fleet.table(a.all))
+    elif a.action == "check":
+        ok, msg = fleet.check(a.usd_per_hour)
+        print(msg)
+        sys.exit(0 if ok else 2)
+    elif a.action == "reserve":
+        m = fleet.reserve(a.id, a.provider, a.gpus, a.usd_per_hour, a.subnet or "", a.task or "")
+        print(f"reserved {m['id']} (${m['usd_per_hour']:.2f}/h) — committed ${fleet.committed_rate():.2f}/h. "
+              f"Before EACH provider create call: tools/btsf res attempt {m['id']} --request-id <name/idempotency key "
+              f"you send>. When the machine is up: tools/btsf res activate {m['id']} --ssh 'user@host'.\n"
+              f"If the create call fails or times out, KEEP the reservation: the machine may exist. Release it only "
+              f"after the provider's instance list shows nothing for it: tools/btsf res rm {m['id']} --verified-gone")
+    elif a.action == "attempt":
+        m = fleet.attempt(a.id, a.request_id or "")
+        print(f"create attempt stamped for {m['id']}" + (f" (request {a.request_id})" if a.request_id else ""))
+    elif a.action == "activate":
+        m = fleet.activate(a.id, a.ssh, a.provider_id or "")
+        print(f"active {m['id']} (${m['usd_per_hour']:.2f}/h) — fleet now ${fleet.burn_rate():.2f}/h running")
+    elif a.action == "add":
+        m = fleet.add(a.id, a.provider, a.ssh, a.gpus, a.usd_per_hour, a.subnet or "", a.task or "")
+        print(f"registered {m['id']} (${m['usd_per_hour']:.2f}/h) — fleet now ${fleet.burn_rate():.2f}/h")
+    elif a.action == "set":
+        fields = dict(kv.split("=", 1) for kv in a.fields)
+        print(fleet.update(a.id, fields))
+    elif a.action == "rm":
+        m = fleet.terminate(a.id, a.verified_gone)
+        print(f"{m['id']} marked {m['status']} — fleet committed ${fleet.committed_rate():.2f}/h")
+    elif a.action == "probe":
+        print("\n".join(fleet.probe()))
+
+
+def cmd_codex(a):
+    sdir = core.resolve_subnet(a.subnet) if a.subnet else None
+    out = Path(a.out).resolve() if a.out else None
+    sys.exit(codex.run(a.role, a.prompt, sdir, out, a.model, a.effort,
+                       True if a.search else (False if a.no_search else None), a.timeout))
+
+
+def cmd_upstream(a):
+    sdir = _sub(a)
+    cfg = core.load_cfg(sdir)
+    ups = [u for u in cfg.get("upstream", []) if not getattr(a, "repo", None) or u["name"] == a.repo]
+    if not ups:
+        raise core.BtsfError("no matching [[upstream]] in subnet.toml")
+    for up in ups:
+        if a.action == "pin":
+            path, sha = watch.pin(sdir, up, a.ref)
+            print(f"{up['name']}={sha}  {core.rel(path)}")
+        else:
+            repo = watch.clone_dir(sdir, up)
+            sha = watch.head_sha(sdir, up)
+            st = core.read_json(sdir / "intel" / f"upstream.{up['name']}.json", {})
+            ref = watch.tracked_ref(repo, up) if (repo / ".git").exists() else "?"
+            print(f"{up['name']}: tracking {ref} @ {str(sha)[:12]} · fetched {core.human_age(st.get('ts'))} · "
+                  f"{len(watch.pins(sdir))} pin(s) · {core.rel(repo)}")
+
+
+def cmd_gate(a):
+    ok, lines = ops.gate(_sub(a), a.run_id)   # always fetches first: the check is only worth what its freshness is
+    print("\n".join(lines))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_hash(a):
+    digest = ops.artifact_hash(Path(a.path))
+    if digest is None:
+        raise core.BtsfError(f"no such file or directory: {a.path}")
+    print(digest)
+
+
+def cmd_bin(a):
+    hit = core.find_bin(a.name)
+    if not hit:
+        raise core.BtsfError(f"{a.name} not found")
+    print(hit)
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(prog="btsf", description=__doc__.split("\n")[0])
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    def subnet_opt(q):
+        q.add_argument("-s", "--subnet", help="subnet dir name, 'sn56' or netuid (optional when only one exists)")
+
+    q = sp.add_parser("new", help="scaffold a subnet workspace — the netuid is enough (name and repo come from the chain)")
+    q.add_argument("netuid", type=int)
+    q.add_argument("slug", nargs="?", help="default: from the name the subnet's owner registered on-chain")
+    q.add_argument("--repo", action="append", help="upstream repo URL (repeatable); default: the one published on-chain")
+    q.add_argument("--network", default="finney"); q.add_argument("--no-clone", action="store_true")
+    q.set_defaults(fn=cmd_new)
+
+    q = sp.add_parser("subnet-info", help="read-only: what a subnet's owner published on-chain (name, repo, site, discord)")
+    q.add_argument("netuid", type=int); q.add_argument("--network", default="finney")
+    q.add_argument("--json", action="store_true"); q.set_defaults(fn=cmd_subnet_info)
+
+    q = sp.add_parser("cloud", help="rental providers: `list` | `rent <provider> --id … --offer …` (through the budget "
+                                    "guard) | `release --id …` | `register-key <provider>` | `pubkey` | <provider> <a "
+                                    "read-only command of its CLI…> (only that provider's key, output scrubbed)")
+    q.add_argument("provider", help="list | rent | release | register-key | pubkey | a provider from config/providers.toml")
+    q.add_argument("args", nargs=argparse.REMAINDER, help="passed to the provider's CLI unchanged")
+    q.add_argument("--timeout", type=int, default=600)
+    q.set_defaults(fn=cmd_cloud)
+
+    q = sp.add_parser("setup", help="first-run setup of this machine: Python env, sandbox, provider CLIs, credentials "
+                                    "file, poller keep-alive (safe to repeat)")
+    q.add_argument("--check", action="store_true", help="report only; change nothing")
+    q.add_argument("--no-poller", action="store_true", help="do not start the poller or install its keep-alive")
+    q.set_defaults(fn=cmd_setup)
+
+    q = sp.add_parser("status", help="one-screen digest: watcher, events, sensors, chain, fleet")
+    q.add_argument("--brief", action="store_true"); q.set_defaults(fn=cmd_status)
+
+    q = sp.add_parser("watch", help="sensors: `once` (single pass) | `run` (the poller, in the foreground) | "
+                                    "`start` / `stop` / `restart` (the poller, detached)")
+    q.add_argument("mode", choices=["once", "run", "start", "stop", "restart"]); subnet_opt(q)
+    q.add_argument("--only", help="sensor name or prefix: upstream | upstream:<repo> | chain | sensor:<name> | discord")
+    q.add_argument("--exact", action="store_true", help="--only must match the sensor name exactly")
+    q.add_argument("--quiet", action="store_true", help="print nothing when there are no new events")
+    q.set_defaults(fn=cmd_watch)
+
+    q = sp.add_parser("health", help="read-only whole-system report: poller, sensors, event backlog, open jobs, "
+                                     "fleet, tools, disk")
+    q.add_argument("--brief", action="store_true", help="verdict and problems only (skips the workspace scan)")
+    q.add_argument("--json", action="store_true"); q.add_argument("--check", action="store_true",
+                                                                  help="exit 1 when degraded, 2 when critical")
+    q.set_defaults(fn=cmd_health)
+
+    q = sp.add_parser("watchdog", help="one supervised pass, as the poller runs it every two minutes: the health "
+                                       "check, an event per NEW problem, then a probe of the fleet (ssh)")
+    q.add_argument("--quiet", action="store_true", help="print only the events queued")
+    q.add_argument("--failed", type=int, help=argparse.SUPPRESS); q.add_argument("--why", help=argparse.SUPPRESS)
+    q.add_argument("--since", help=argparse.SUPPRESS)
+    q.set_defaults(fn=cmd_watchdog)
+
+
+    q = sp.add_parser("job", help="registry of delegated work: start | beat | done | fail | lost | list")
+    j2 = q.add_subparsers(dest="action", required=True)
+    s = j2.add_parser("start", help="register a delegation BEFORE dispatching it; prints the job id for the brief")
+    s.add_argument("--agent", required=True, help="who does it: an agent role, or a label such as train / codex")
+    subnet_opt(s); s.add_argument("--chunk"); s.add_argument("--eta", type=float, metavar="MIN",
+                                                              help="minutes until a result is expected")
+    s.add_argument("--beat-every", type=float, metavar="MIN",
+                   help="the job promises a beat this often; longer silence means it died (long local processes)")
+    s.add_argument("--where", help="how to check on it: tmux session, log path, machine id, worktree")
+    s.add_argument("--detached", action="store_true",
+                   help="the work outlives this session (tmux, nohup, a remote machine): do not tie it to the session")
+    s.add_argument("task", help="one line: the outcome wanted")
+    s = j2.add_parser("beat", help="a sign of life from a running job; --eta re-states its deadline from now")
+    s.add_argument("id"); s.add_argument("--note"); s.add_argument("--eta", type=float, metavar="MIN")
+    for name, text in (("done", "it returned a result"), ("fail", "it returned a failure"),
+                       ("lost", "it never returned — crashed, vanished or was cut off (partial work may exist)")):
+        s = j2.add_parser(name, help=text); s.add_argument("id"); s.add_argument("--result")
+    s = j2.add_parser("list", help="read-only: open jobs with deadline state"); subnet_opt(s)
+    s.add_argument("--all", action="store_true", help="include the last 20 closed jobs")
+    q.set_defaults(fn=cmd_job)
+
+    q = sp.add_parser("events", help="read-only: list pending events | follow (stream new ones)")
+    q.add_argument("action", nargs="?", default="list", choices=["list", "follow"]); subnet_opt(q)
+    q.add_argument("--sev", choices=events.SEVS); q.add_argument("-v", "--verbose", action="store_true")
+    q.add_argument("--idle-exit", type=int, default=0, help="follow: exit after N seconds")
+    q.set_defaults(fn=cmd_events)
+
+    q = sp.add_parser("event", help="show one event | add one by hand (a pasted announcement) | trim the archive")
+    e2 = q.add_subparsers(dest="action", required=True)
+    s = e2.add_parser("show"); s.add_argument("id"); s.add_argument("--json", action="store_true"); subnet_opt(s)
+    s = e2.add_parser("add"); subnet_opt(s); s.add_argument("title")
+    s.add_argument("--source", default="manual"); s.add_argument("--sev", default="P1", choices=events.SEVS)
+    s.add_argument("--detail")
+    s = e2.add_parser("trim", help="drop old archived events (after the analyzer digested them)"); subnet_opt(s)
+    s.add_argument("--keep", type=int, default=300)
+    q.set_defaults(fn=cmd_event)
+
+    q = sp.add_parser("ack", help="mark events handled (moves them to the archive)")
+    q.add_argument("ids", nargs="*"); q.add_argument("--note"); subnet_opt(q)
+    q.add_argument("--all-sev", choices=events.SEVS, help="ack every pending event of this severity")
+    q.set_defaults(fn=cmd_ack)
+
+    q = sp.add_parser("hotkeys", help="our hotkeys, ranks, immunity, prune position, top miners, coldkey clusters")
+    subnet_opt(q); q.set_defaults(fn=cmd_hotkeys)
+
+    q = sp.add_parser("run", help="experiment ledger: add | list | best")
+    r2 = q.add_subparsers(dest="action", required=True)
+    s = r2.add_parser("add"); subnet_opt(s)
+    s.add_argument("--hyp", required=True, help="hypothesis tested, one line")
+    s.add_argument("--change", help="what was changed"); s.add_argument("--metric", action="append", default=[], metavar="K=V")
+    s.add_argument("--baseline", action="append", default=[], metavar="K=V")
+    s.add_argument("--tier", required=True, choices=ops.TIERS); s.add_argument("--verdict", required=True, choices=ops.VERDICTS)
+    s.add_argument("--n", type=int, help="sample size behind the metric")
+    s.add_argument("--validator", action="append", metavar="REPO=SHA",
+                   help="validator revision scored against (full sha); required for --tier parity unless --pin is given")
+    s.add_argument("--pin", action="append", metavar="PATH",
+                   help="pinned validator checkout the run was scored in (path printed by `upstream pin`)")
+    s.add_argument("--artifact-sha256", metavar="DIGEST",
+                   help="digest of --artifact taken BEFORE scoring (`tools/btsf hash <path>`); required for --tier parity")
+    s.add_argument("--chunk"); s.add_argument("--artifact"); s.add_argument("--note")
+    for name in ("list", "best"):
+        s = r2.add_parser(name); subnet_opt(s); s.add_argument("--last", type=int); s.add_argument("--verdict", choices=ops.VERDICTS)
+        if name == "best":
+            s.add_argument("--by", required=True, help="metric name"); s.add_argument("--min", action="store_true")
+    q.set_defaults(fn=cmd_run)
+
+    q = sp.add_parser("tidy", help="report clutter; --apply removes only always-safe items")
+    subnet_opt(q); q.add_argument("--apply", action="store_true")
+    q.add_argument("--check", action="store_true", help="exit 1 when issues are found")
+    q.set_defaults(fn=cmd_tidy)
+
+    q = sp.add_parser("res", help="fleet ledger: list | check | reserve | attempt | activate | add | set | rm | probe")
+    f2 = q.add_subparsers(dest="action", required=True)
+    s = f2.add_parser("list"); s.add_argument("--all", action="store_true")
+    s = f2.add_parser("check", help="advisory price check (reserves nothing); exit 2 = over budget")
+    s.add_argument("usd_per_hour", type=float)
+    s = f2.add_parser("reserve", help="claim budget BEFORE asking a provider for a machine (atomic; refuses over the cap)")
+    s.add_argument("--id", required=True); s.add_argument("--provider", required=True); s.add_argument("--gpus", default="none")
+    s.add_argument("--usd-per-hour", type=float, required=True); s.add_argument("--subnet"); s.add_argument("--task")
+    s = f2.add_parser("attempt", help="stamp a provider create call you are about to make for a reservation")
+    s.add_argument("id"); s.add_argument("--request-id", help="the name / idempotency key you send to the provider")
+    s = f2.add_parser("activate", help="the provider created the reserved machine")
+    s.add_argument("id"); s.add_argument("--ssh", required=True, help="'user@host [-p port]'"); s.add_argument("--provider-id")
+    s = f2.add_parser("add", help="register a machine that already exists (this box, an owned server)")
+    s.add_argument("--id", required=True); s.add_argument("--provider", required=True)
+    s.add_argument("--ssh", required=True, help="'user@host [-p port]' or 'local'"); s.add_argument("--gpus", default="none")
+    s.add_argument("--usd-per-hour", type=float, required=True); s.add_argument("--subnet"); s.add_argument("--task")
+    s = f2.add_parser("set"); s.add_argument("id"); s.add_argument("fields", nargs="+", metavar="key=value")
+    s = f2.add_parser("rm", help="write a machine off / release a reservation — only once the provider shows it gone")
+    s.add_argument("id"); s.add_argument("--verified-gone", action="store_true",
+                                        help="you checked the provider's instance list: nothing is running for this id")
+    f2.add_parser("probe")
+    q.set_defaults(fn=cmd_res)
+
+    q = sp.add_parser("codex", help="second opinion from Codex: review | research | ask")
+    q.add_argument("role", choices=codex.ROLES); subnet_opt(q)
+    q.add_argument("prompt", nargs="*", help="task text, @file to inline a file, or '-' for stdin")
+    q.add_argument("-o", "--out"); q.add_argument("--model"); q.add_argument("--effort")
+    q.add_argument("--search", action="store_true"); q.add_argument("--no-search", action="store_true")
+    q.add_argument("--timeout", type=int, help="minutes")
+    q.set_defaults(fn=cmd_codex)
+
+    q = sp.add_parser("upstream", help="validator code: status (tracked ref, sha) | pin (immutable checkout for parity)")
+    q.add_argument("action", choices=["status", "pin"]); subnet_opt(q)
+    q.add_argument("--repo", help="upstream name (default: all)"); q.add_argument("--ref", help="pin: commit / tag / branch")
+    q.set_defaults(fn=cmd_upstream)
+
+    q = sp.add_parser("gate", help="pre-submission check (fetches upstream first): scored parity run, artifact "
+                                   "unchanged, validator not moved")
+    q.add_argument("run_id"); subnet_opt(q)
+    q.set_defaults(fn=cmd_gate)
+
+    q = sp.add_parser("hash", help="sha256 of a file or directory, as the ledger and the gate compute it")
+    q.add_argument("path"); q.set_defaults(fn=cmd_hash)
+
+    q = sp.add_parser("bin", help="print the resolved path of a CLI (codex | claude)")
+    q.add_argument("name", choices=["codex", "claude"]); q.set_defaults(fn=cmd_bin)
+
+    # argparse binds a `nargs="*"` positional to nothing when an option precedes it (`ack --note x E12`,
+    # `codex review -o out.md "text"`), then rejects the real values. Accept them in either order.
+    a, extra = p.parse_known_args(argv)
+    if extra:
+        dest = {"ack": "ids", "codex": "prompt"}.get(a.cmd)
+        if not dest or any(x.startswith("-") and x != "-" for x in extra):
+            p.error("unrecognized arguments: " + " ".join(extra))
+        setattr(a, dest, list(getattr(a, dest)) + extra)
+    return a
+
+
+def main():
+    core.load_credentials()
+    a = parse()
+    try:
+        a.fn(a)
+    except core.BtsfError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

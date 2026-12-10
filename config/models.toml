@@ -1,0 +1,5 @@
+# Codex second-opinion channel (tools/btsf codex). Claude agents set their model in .claude/agents/<name>.md.
+[codex]
+model = "gpt-6.2-astra"
+effort = "xhigh"
+timeout_minutes = 45

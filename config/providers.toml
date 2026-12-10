@@ -1,0 +1,96 @@
+# Rental providers the resource-manager may use. No secrets here: each provider's key lives in
+# config/credentials.toml, in the section with the provider's name. To add a provider, add an entry.
+#
+# Agents never run a provider's CLI directly. They go through `tools/btsf cloud`, which reads this file:
+#
+#   tools/btsf cloud list                         which providers are usable right now
+#   tools/btsf cloud <provider> <safe command…>   only the commands listed under `safe` below, run with that
+#                                                 provider's key and nothing else, the key scrubbed from the output
+#   tools/btsf cloud rent <provider> --id <our name> --offer <id> [--query '…'] [--disk GB] [-- extra create args]
+#                                                 the ONLY way a paid machine is started: the price is read from the
+#                                                 provider, reserved against the budget, and only then is it created
+#   tools/btsf cloud release --id <our name>      the ONLY way one is destroyed: the instance our ledger recorded
+#
+# Fields:  cli / pip    the executable, and the package `tools/btsf setup` installs into .venv to provide it
+#          keys         environment names the CLI reads; filled from config/credentials.toml ([vast] api_key → VAST_API_KEY)
+#          env          fixed, non-secret settings for the CLI
+#          safe         read-only subcommands; everything else is refused by the passthrough
+#          deny_flags   options refused anywhere (those that could send the key elsewhere or switch account)
+#          pin          arguments appended to every call, so the endpoint is fixed
+#          create_allow the only extra arguments `cloud rent` accepts after `--`
+#
+# This file decides what runs with your provider keys. Like config/policy.toml it is edited by the human only.
+#          offer        how to list offers as JSON;  price_field: USD per hour in that answer
+#          create       how to create one machine from an offer;  created_ok / created_id: where the answer says so
+#          list         how to list our instances as JSON;  destroy: how to destroy one
+
+[vast]
+name = "Vast.ai"
+good_for = "full VMs with many CPU cores, and GPUs by the hour"
+cli = "vastai"
+pip = "vastai"
+keys = ["VAST_API_KEY"]
+safe = ["search offers", "search templates", "show instances", "show instance", "show ssh-keys", "ssh-url", "logs"]
+deny_flags = ["--url", "--api-key", "--curl", "--explain"]
+pin = ["--url", "https://console.vast.ai"]     # appended last to every call: the key is only ever sent here
+# Search (the query is ONE argument):
+#   GPUs:  tools/btsf cloud vast search offers 'gpu_name=RTX_4090 num_gpus=1 reliability>0.98' -o dph --limit 20 --raw
+#   VMs:   tools/btsf cloud vast search offers 'vms_enabled=true cpu_cores_effective>=64 cpu_ram>=128' -o dph --limit 20 --raw
+# An offer cannot be looked up by its id alone, so `cloud rent` needs the same --query that found it.
+offer = ["search", "offers", "{query}", "-o", "dph", "--limit", "1000", "--storage", "{disk}", "--raw"]
+offer_needs_query = true
+offer_id_fields = ["id"]
+price_field = "dph_total"            # includes storage for the disk size asked for; bandwidth is billed on top, per byte
+# Create needs an image: after `--`, pass  --image <docker image>   or   --template_hash <hash>.
+# A VM is an offer with vms_enabled=true created with a VM template or the image docker.io/vastai/kvm:<tag>
+# (beta: every VM offer also carries a GPU, start-up can take 30+ minutes, ssh only, and the account's ssh key must
+# be registered first:  tools/btsf cloud register-key vast ).
+create = ["create", "instance", "{offer}", "--disk", "{disk}", "--ssh", "--direct", "--label", "{label}", "--retry", "1", "--raw"]
+create_needs = ["--image", "--template_hash"]
+# Everything else `create instance` accepts is refused — notably --bid_price and the paid-volume options.
+create_allow = ["--image", "--template_hash", "--login", "--onstart", "--onstart-cmd", "--entrypoint", "--env", "--args",
+                "--jupyter", "--jupyter-dir", "--jupyter-lab", "--lang-utf", "--python-utf", "--cancel-unavail"]
+created_ok = "success"
+created_id = "new_contract"
+create_timeout = 300
+list = ["show", "instances", "--raw"]
+list_id_field = "id"
+list_label_field = "label"
+# In the list: ssh over  public_ipaddr + ports["22/tcp"][0]["HostPort"]  (direct) or  ssh_host + ssh_port  (proxy), user root.
+# actual_status: loading → running; exited / unknown / offline never become running.
+destroy = ["destroy", "instance", "{instance}", "-y"]
+show = ["show", "instance", "{instance}", "--raw"]       # asked again before a ledger entry is closed
+show_gone_null = "instances"                              # the answer {"instances": null} means: no such instance
+ssh_key = ["create", "ssh-key", "{pubkey}"]               # used by `tools/btsf cloud register-key vast` with OUR key only
+
+[lium]
+name = "Lium.io"
+good_for = "low-cost GPUs (containers with ssh — no VMs)"
+cli = "lium"
+pip = "lium.io"
+keys = ["LIUM_API_KEY"]
+env = { LIUM_NONINTERACTIVE = "1" }
+safe = ["ls", "ps", "describe", "templates", "balance", "spend", "quote", "whoami"]
+deny_flags = ["--workspace", "-w"]
+# Search:  tools/btsf cloud lium ls --gpu H100 --count 1 --max-price 2.50 --min-cpus 32 --reliable --format json
+# (cheapest per GPU-hour first; fields: id, huid, gpu_type, gpu_count, price_per_hour, cpu_count, ram_gb, vram_gb, tier)
+offer = ["ls", "--format", "json"]
+offer_id_fields = ["id", "huid"]
+price_field = "price_per_hour"       # billed per second; stops when the pod is removed
+# After `--` pass the image: --image <docker image>  or  --template_id <id>   (optional: --ttl 6h, --budget 12.50)
+# This machine's ssh key (~/.ssh/id_ed25519) is registered with Lium automatically on the first rent.
+create = ["up", "{offer}", "--name", "{label}", "--yes", "--json"]
+# Everything else `up` accepts is refused — notably -v/--volume (paid) and the options that pick another node.
+create_allow = ["--image", "--template_id", "-t", "--dockerfile", "-e", "--env", "--entrypoint", "--cmd", "--internal-ports",
+                "-p", "--ports", "--ttl", "--until", "--budget", "--timeout", "--ready-timeout", "--jupyter",
+                "--verify-gpus", "--strict-gpus", "--no-backup"]
+created_ok = "pod"
+created_id = "pod.id"
+create_timeout = 1200                # `lium up` returns once ssh answers (up to 15 minutes)
+list = ["ps", "--format", "json"]
+list_id_field = "id"
+list_label_field = "name"
+# In the list: ssh_cmd is the ready command ("ssh root@<host> -p <port>"); status PENDING → RUNNING.
+destroy = ["rm", "{instance}", "--yes", "--name-only"]
+show = ["ps", "{instance}", "--format", "json"]           # asked again before a ledger entry is closed
+show_gone_rc = [5]                                        # exit status 5 means: pod not found

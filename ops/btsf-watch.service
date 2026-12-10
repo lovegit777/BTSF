@@ -1,0 +1,24 @@
+# systemd user unit: keeps the sensor poller alive across crashes and reboots.
+#
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|@WORKSPACE@|$(pwd)|g" ops/btsf-watch.service > ~/.config/systemd/user/btsf-watch.service
+#   systemctl --user daemon-reload && systemctl --user enable --now btsf-watch
+#   loginctl enable-linger "$USER"        # keep it running when you are logged out
+#   journalctl --user -u btsf-watch -f    # logs
+[Unit]
+Description=BTSF sensor poller (upstream, chain, custom sensors)
+After=network-online.target
+
+[Service]
+WorkingDirectory=@WORKSPACE@
+ExecStart=@WORKSPACE@/tools/btsf watch run
+Restart=always
+RestartSec=10
+# Stop only the poller itself. With the default (control-group) a restart would also kill every P0 wake hook
+# in flight; hooks run under a supervisor of their own, with their own deadline, and must outlive a restart.
+KillMode=process
+# exit 3 = another poller already holds this workspace's lock: do not fight it
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=default.target

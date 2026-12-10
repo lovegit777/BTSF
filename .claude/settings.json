@@ -1,0 +1,55 @@
+{
+  "agent": "orchestrator",
+  "effortLevel": "xhigh",
+  "permissions": {
+    "allow": [
+      "Bash(tools/btsf:*)",
+      "Bash(./tools/btsf:*)"
+    ],
+    "ask": [
+      "Bash(btcli:*)",
+      "Bash(.venv/bin/btcli:*)",
+      "Bash(./.venv/bin/btcli:*)"
+    ],
+    "deny": [
+      "Read(~/.bittensor/**)",
+      "Edit(~/.bittensor/**)",
+      "Read(~/.ssh/**)",
+      "Read(/.env)",
+      "Edit(/.env)",
+      "Edit(/config/policy.toml)",
+      "Edit(/.claude/settings.json)",
+      "Read(/config/credentials.toml)",
+      "Edit(/config/credentials.toml)",
+      "Read(/config/credentials.toml.*)",
+      "Edit(/config/providers.toml)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo '[BTSF status]'; \"$CLAUDE_PROJECT_DIR\"/tools/btsf status --brief 2>/dev/null || echo 'tools/btsf status failed - run it by hand'"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Keep: the active subnet(s); chunk ids in flight with where each runs and how to check it; pending event ids and their severity; decisions made this session with their reasons; anything awaiting the human. Drop: tool output, diffs, file contents, logs and agent transcripts - the workspace files (STATE.md, PLAN.md, the ledger) already hold them.'"
+          }
+        ]
+      }
+    ]
+  },
+  "claudeMdExcludes": [
+    "**/subnets/*/upstream/**/CLAUDE.md",
+    "**/subnets/*/upstream/**/CLAUDE.local.md",
+    "**/subnets/*/upstream/**/.claude/rules/**"
+  ]
+}
